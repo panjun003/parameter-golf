@@ -69,6 +69,7 @@ class Hyperparameters:
     tie_embeddings = bool(int(os.environ.get("TIE_EMBEDDINGS", "1")))
     rope_base = float(os.environ.get("ROPE_BASE", 10000.0))
     logit_softcap = float(os.environ.get("LOGIT_SOFTCAP", 30.0))
+    layer_setting_str = os.environ.get("layer_setting_str", "")
 
     # Optimizer hyperparameters.
     embed_lr = float(os.environ.get("EMBED_LR", 0.6))
@@ -614,8 +615,24 @@ class MLP(nn.Module):
 
     def forward(self, x: Tensor) -> Tensor:
         x = torch.relu(self.fc(x))
+        # x = F.leaky_relu(self.fc(x), negative_slope=0.5)
         return self.proj(x.square())
 
+class MLPSwiGLU(nn.Module):
+    def __init__(self, dim: int, mlp_mult: int):
+        super().__init__()
+        # total =  dim * dim * mlp_mult * 2 = dim * hidden_2 * 3 => hidden_2 = (dim * mlp_mult * 2) // 3
+        hidden = (dim * mlp_mult * 2) // 3
+        # round up to the nearest multiple 128 for better efficiency
+        hidden = ((hidden + 127) // 128) * 128 
+        self.gate = CastedLinear(dim, hidden, bias=False)
+        self.up = CastedLinear(dim, hidden, bias=False)
+        self.down = CastedLinear(hidden, dim, bias=False)
+        # self.down._zero_init = True
+        self.act_fun = torch.nn.SiLU()
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.down(self.act_fun(self.gate(x)) * self.up(x))
 
 class Block(nn.Module):
     def __init__(
@@ -644,7 +661,44 @@ class Block(nn.Module):
         x = x + self.mlp_scale.to(dtype=x.dtype)[None, None, :] * self.mlp(self.mlp_norm(x))
         return x
 
+class BlockMultiLinear(nn.Module):
+    def __init__(
+        self,
+        dim: int,
+        num_heads: int,
+        num_kv_heads: int,
+        mlp_mult: int,
+        rope_base: float,
+        qk_gain_init: float,
+        num_linear_layer:int=1
+    ):
+        super().__init__()
+        self.attn_norm = RMSNorm()
+        self.attn = CausalSelfAttention(dim, num_heads, num_kv_heads, rope_base, qk_gain_init)
+        self.num_linear_layer = num_linear_layer
+        self.mlp_layers_scale = nn.ParameterList()
+        self.mlp_layers_norm = nn.ModuleList()
+        self.mlp_layers = nn.ModuleList()
+        for _ in range(self.num_linear_layer):
+            self.mlp_layers_norm.append(RMSNorm())
+            self.mlp_layers_scale.append(nn.Parameter(torch.ones(dim, dtype=torch.float32)))
+            self.mlp_layers.append(MLP(dim, mlp_mult))
+        self.attn_scale = nn.Parameter(torch.ones(dim, dtype=torch.float32))
+        self.resid_mix = nn.Parameter(torch.stack((torch.ones(dim), torch.zeros(dim))).float())
 
+    def forward(self, x: Tensor, x0: Tensor) -> Tensor:
+        mix = self.resid_mix.to(dtype=x.dtype)
+        x = mix[0][None, None, :] * x + mix[1][None, None, :] * x0
+        attn_out = self.attn(self.attn_norm(x))
+        x = x + self.attn_scale.to(dtype=x.dtype)[None, None, :] * attn_out
+        hidden_states = x
+        for i in range(self.num_linear_layer):
+            residual = hidden_states
+            hidden_states = self.mlp_layers_norm[i](hidden_states)
+            hidden_states = self.mlp_layers_scale[i].to(dtype=x.dtype)[None, None, :] * self.mlp_layers[i](hidden_states)
+            hidden_states = hidden_states + residual
+        return hidden_states
+    
 class GPT(nn.Module):
     def __init__(
         self,
@@ -659,6 +713,7 @@ class GPT(nn.Module):
         logit_softcap: float,
         rope_base: float,
         qk_gain_init: float,
+        layer_setting_str:str,
     ):
         super().__init__()
         if logit_softcap <= 0.0:
@@ -667,23 +722,44 @@ class GPT(nn.Module):
         self.tied_embed_init_std = tied_embed_init_std
         self.logit_softcap = logit_softcap
         self.tok_emb = nn.Embedding(vocab_size, model_dim)
+        if layer_setting_str:
+            print(layer_setting_str)
+            self.blocks = nn.ModuleList()
+            layer_settings = layer_setting_str.split("-")
+            for setting in layer_settings:
+                block_num, num_linear_layer = setting.split("x")
+                block_num = int(block_num)
+                num_linear_layer = int(num_linear_layer)
+                for _ in range(block_num):
+                    block = BlockMultiLinear(
+                        model_dim,
+                        num_heads,
+                        num_kv_heads,
+                        mlp_mult,
+                        rope_base,
+                        qk_gain_init,
+                        num_linear_layer
+                    )
+                    self.blocks.append(block)
+        else:
+            self.blocks = nn.ModuleList(
+                [
+                    Block(
+                        model_dim,
+                        num_heads,
+                        num_kv_heads,
+                        mlp_mult,
+                        rope_base,
+                        qk_gain_init,
+                    )
+                    for i in range(num_layers)
+                ]
+            )
+        num_layers = len(self.blocks)
         self.num_encoder_layers = num_layers // 2
         self.num_decoder_layers = num_layers - self.num_encoder_layers
         self.num_skip_weights = min(self.num_encoder_layers, self.num_decoder_layers)
         self.skip_weights = nn.Parameter(torch.ones(self.num_skip_weights, model_dim, dtype=torch.float32))
-        self.blocks = nn.ModuleList(
-            [
-                Block(
-                    model_dim,
-                    num_heads,
-                    num_kv_heads,
-                    mlp_mult,
-                    rope_base,
-                    qk_gain_init,
-                )
-                for i in range(num_layers)
-            ]
-        )
         self.final_norm = RMSNorm()
         self.lm_head = None if tie_embeddings else CastedLinear(model_dim, vocab_size, bias=False)
         if self.lm_head is not None:
@@ -835,6 +911,7 @@ def main() -> None:
         logit_softcap=args.logit_softcap,
         rope_base=args.rope_base,
         qk_gain_init=args.qk_gain_init,
+        layer_setting_str=args.layer_setting_str
     ).to(device).bfloat16()
     for module in base_model.modules():
         if isinstance(module, CastedLinear):
